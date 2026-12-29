@@ -153,9 +153,16 @@ fn has_cp(name: str, cp: u64) -> bool { any_cp(name, cp, cp) }
 /// Check a single file name (one path component, valid UTF-8).
 pub fn check_name(name: str) -> Vec<Issue> {
     let out: Vec<Issue> = []
-    let bidi = first_cp(name, 0)
+    let bidi = 0
+    let bidi_sev: u64 = 0
+    for cp in cps(name) {
+        if is_bidi(cp) {
+            let sev = if cp == 8206 || cp == 8207 || cp == 1564 { 1 } else { 3 }
+            if sev > bidi_sev { bidi_sev = sev; bidi = cp }
+        }
+    }
     if bidi != 0 {
-        let sev = if bidi == 8206 || bidi == 8207 || bidi == 1564 { 1 } else { 3 }
+        let sev = bidi_sev
         let msg = "bidi control U+"
         msg.push(hex4(bidi))
         msg.push(" can visually reorder the name/extension")
@@ -190,10 +197,14 @@ pub fn check_name(name: str) -> Vec<Issue> {
         out.push(Issue { code: "trailing-dot", severity: 2,
             message: "trailing dot is stripped on Windows (name collision risk)" })
     }
-    if has_cp(name, 60) || has_cp(name, 62) || has_cp(name, 58) || has_cp(name, 34)
+    if has_cp(name, 58) {
+        out.push(Issue { code: "windows-ads", severity: 2,
+            message: "colon can hide an NTFS alternate data stream (file.txt:hidden.exe)" })
+    }
+    if has_cp(name, 60) || has_cp(name, 62) || has_cp(name, 34)
         || has_cp(name, 124) || has_cp(name, 63) || has_cp(name, 42) {
         out.push(Issue { code: "windows-illegal", severity: 1,
-            message: "character illegal on Windows/NTFS (<>:\"|?*)" })
+            message: "character illegal on Windows/NTFS (<>\"|?*)" })
     }
     let parts = name.split(".")
     if parts.len() > 0 {
@@ -213,9 +224,19 @@ pub fn check_name(name: str) -> Vec<Issue> {
             out.push(Issue { code: "windows-reserved", severity: 2, message: msg })
         }
     }
-    if parts.len() >= 3 {
-        let last = lower(parts[parts.len() - 1])
-        let prev = lower(parts[parts.len() - 2])
+    let cleaned = ""
+    for cp in cps(name) {
+        if !is_bidi(cp) && !is_zero_width(cp) { append_cp(mut cleaned, cp) }
+    }
+    loop {
+        if cleaned.ends_with(" ") || cleaned.ends_with(".") {
+            cleaned = cleaned[0..cleaned.len() - 1].clone()
+        } else { break }
+    }
+    let cparts = cleaned.split(".")
+    if cparts.len() >= 3 {
+        let last = lower(cparts[cparts.len() - 1])
+        let prev = lower(cparts[cparts.len() - 2])
         if in_list(risky_exts(), last) && in_list(doc_exts(), prev) {
             let msg = "looks like ."
             msg.push(prev)
@@ -304,7 +325,11 @@ pub fn check_name(name: str) -> Vec<Issue> {
 pub fn collision_key(name: str) -> str {
     let kept = ""
     for cp in cps(name) {
-        if !is_bidi(cp) && !is_zero_width(cp) && !is_control(cp) && cp != 9 {
+        if !is_bidi(cp) && !is_zero_width(cp) && !is_control(cp) && cp != 9
+            && cp != 8204 && cp != 8205
+            && !(cp >= 917504 && cp <= 917631)
+            && !(cp >= 65024 && cp <= 65039)
+            && !(cp >= 917760 && cp <= 917999) {
             append_cp(mut kept, cp)
         }
     }
@@ -324,7 +349,13 @@ pub fn collision_key(name: str) -> str {
 pub fn sanitize(s: str) -> str {
     let out = ""
     for cp in cps(s) {
-        if is_bidi(cp) || is_zero_width(cp) || is_control(cp) || cp == 9 {
+        if cp == 92 {
+            out.push("\\\\")
+        } else if is_bidi(cp) || is_zero_width(cp) || is_control(cp) || cp == 9
+            || cp == 8205
+            || (cp >= 917504 && cp <= 917631)
+            || (cp >= 65024 && cp <= 65039)
+            || (cp >= 917760 && cp <= 917999) {
             out.push("\\u{")
             out.push(hex4(cp))
             out.push("}")
@@ -351,7 +382,8 @@ pub fn json_escape(s: str) -> str {
             out.push("\\u")
             out.push(lower(hex4(56320 + v % 1024)))
         }
-        else if cp < 32 || is_bidi(cp) || is_zero_width(cp) {
+        else if cp < 32 || is_bidi(cp) || is_zero_width(cp) || cp == 8205
+            || (cp >= 65024 && cp <= 65039) {
             out.push("\\u")
             out.push(lower(hex4(cp)))
         } else {
@@ -519,6 +551,17 @@ fn scan(roots: Vec<str>, max_depth: i64) -> Report
             }
         }
     }
+    report.findings.sort_by { (a, b) -> std.Ordering =>
+        if a.severity != b.severity {
+            if a.severity > b.severity { .Less } else { .Greater }
+        } else if a.path != b.path {
+            if a.path < b.path { .Less } else { .Greater }
+        } else if a.code != b.code {
+            if a.code < b.code { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
     report
 }
 
@@ -549,7 +592,7 @@ pub fn render_text(report: Report) -> str {
 }
 
 pub fn render_json(report: Report) -> str {
-    let out = "{\"tool\":\"bidi-name-guard-blood\",\"version\":\"0.1.0\",\"schema\":1,\"scanned\":"
+    let out = "{\"tool\":\"bidi-name-guard-blood\",\"version\":\"0.1.1\",\"schema\":1,\"scanned\":"
     std.text.push_u64(mut out, report.scanned)
     out.push(",\"findings\":[")
     let i: u64 = 0
@@ -582,7 +625,7 @@ pub fn render_json(report: Report) -> str {
 }
 
 fn help_text() -> str {
-    "bidi-name-guard-blood 0.1.0 — audit filenames for bidi spoofing and invisible traps\n\nUSAGE:\n    bidi-name-guard-blood [--json] [--strict] [--max-depth N] [PATH...]\n\nWith no PATH, scans the current directory. Read-only; never follows symlinks.\n\nEXIT CODES:\n    0  no medium/high findings (with --strict: no findings at all)\n    1  findings at/above the threshold\n    2  usage error or partial scan (unreadable / non-UTF-8 directory)\n"
+    "bidi-name-guard-blood 0.1.1 — audit filenames for bidi spoofing and invisible traps\n\nUSAGE:\n    bidi-name-guard-blood [--json] [--strict] [--max-depth N] [PATH...]\n\nWith no PATH, scans the current directory. Read-only; never follows symlinks.\n\nEXIT CODES:\n    0  no medium/high findings (with --strict: no findings at all)\n    1  findings at/above the threshold\n    2  usage error or partial scan (unreadable / non-UTF-8 directory)\n"
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
@@ -618,7 +661,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 std.sys.Stdio.write_out(help_text())?
                 return 0
             } else if arg == "--version" || arg == "-V" {
-                std.sys.Stdio.write_out("bidi-name-guard-blood 0.1.0\n")?
+                std.sys.Stdio.write_out("bidi-name-guard-blood 0.1.1\n")?
                 return 0
             } else if arg == "--max-depth" {
                 if i >= args.len() {
@@ -721,6 +764,24 @@ test "collision key and sanitize" {
     assert collision_key("Report.pdf") == collision_key("report\u{200B}.pdf")
     assert sanitize("a\u{202E}b") == "a\\u{202E}b"
     assert json_escape("a\"b") == "a\\\"b"
+}
+
+test "bidi highest severity wins" {
+    let issues = check_name("a\u{200E}b\u{202E}c.txt")
+    assert issues.len() > 0
+    assert issues[0].severity == 3
+}
+
+test "double extension tail tricks" {
+    assert check_name("invoice.pdf.exe ").len() > 0
+    assert check_name("invoice.pdf.exe.").len() > 0
+    assert check_name("file.txt:hidden.exe").len() > 0
+}
+
+test "collision key invisible variants" {
+    assert collision_key("a\u{E0041}.txt") == collision_key("a.txt")
+    assert collision_key("a\u{200D}.txt") == collision_key("a.txt")
+    assert sanitize("a\u{E0041}b") == "a\\u{E0041}b"
 }
 
 test "bytes hex" {

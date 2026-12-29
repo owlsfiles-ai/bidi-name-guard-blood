@@ -22,6 +22,7 @@ traps. Read-only; never follows symlinks; never opens file contents.
 | `mixed-confusable-script` | medium | Cyrillic `а` inside Latin `paypal` |
 | `windows-reserved` | medium | `CON.txt`, `COM¹`, `CONIN$` |
 | `edge-space` / `trailing-dot` | medium | stripped on Windows → collisions |
+| `windows-ads` | medium | `file.txt:hidden.exe` NTFS alternate data stream |
 | `lookalike-dot` | medium | fullwidth `．` faking an extension boundary |
 | `leading-dash`, `windows-illegal`, `decomposed-unicode`, `fullwidth`, `variation-selector`, `tab-in-name` | low | portability traps |
 
@@ -51,7 +52,7 @@ non-UTF-8 directory it cannot descend into — never reported as clean).
 
 ## Download
 
-- Linux x86_64 binary: https://github.com/owlsfiles-ai/bidi-name-guard-blood/releases/download/v0.1.0/bidi-name-guard-blood-linux-x86_64.tar.gz
+- Linux x86_64 binary: https://github.com/owlsfiles-ai/bidi-name-guard-blood/releases/download/v0.1.1/bidi-name-guard-blood-linux-x86_64.tar.gz
 - Source: https://github.com/owlsfiles-ai/bidi-name-guard-blood
 - Rust edition: https://github.com/owlsfiles-ai/bidi-name-guard
 
@@ -65,7 +66,7 @@ blood build -o bidi-name-guard-blood
 
 ## Limits (honest)
 
-Alpha 0.1.0 on Blood 0.0.26. Script detection covers
+Alpha 0.1.1 on Blood 0.0.26. Script detection covers
 Latin/Cyrillic/Greek confusables only; no full Unicode normalization
 (NFC/NFD collisions are hinted, not proven); Windows behavior is
 modeled, not tested on Windows. Blood 0.0.26 has no `list_os`, so a
