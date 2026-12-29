@@ -1,0 +1,728 @@
+/// bidi-name-guard — Blood edition.
+/// Filename safety auditing: bidi spoofing, invisible characters,
+/// Windows traps and sibling-name collisions. Read-only, never follows
+/// symlinks, never opens file contents.
+/// Blood is early pre-alpha (anomalyco/blood); pinned to 0.0.26.
+namespace bidi_name_guard_blood
+
+/// severity: 1 low, 2 medium, 3 high
+pub struct Issue { code: str, severity: u64, message: str }
+
+pub struct Finding {
+    path: str,
+    name: str,
+    code: str,
+    severity: u64,
+    message: str,
+}
+
+pub struct Report {
+    scanned: u64,
+    findings: Vec<Finding>,
+    errors: Vec<str>,
+}
+
+fn cps(name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in name.chars() { out.push(c.to_u64()) }
+    out
+}
+
+fn is_bidi(cp: u64) -> bool {
+    (cp >= 8234 && cp <= 8238) || (cp >= 8294 && cp <= 8297)
+        || cp == 8206 || cp == 8207 || cp == 1564
+}
+
+fn is_zero_width(cp: u64) -> bool {
+    cp == 8203 || cp == 65279 || (cp >= 8288 && cp <= 8292) || cp == 173
+}
+
+fn is_control(cp: u64) -> bool {
+    (cp < 32 && cp != 9) || (cp >= 127 && cp <= 159) || cp == 8232 || cp == 8233
+}
+
+fn is_latin(cp: u64) -> bool {
+    (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 192 && cp <= 591)
+}
+
+fn is_cyrillic(cp: u64) -> bool { cp >= 1024 && cp <= 1279 }
+
+fn is_greek(cp: u64) -> bool { cp >= 880 && cp <= 1023 }
+
+fn hex4(cp: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    if cp == 0 { return "0000" }
+    let extra = ""
+    let v = cp
+    loop {
+        if v == 0 { break }
+        let d = v % 16
+        let one = digits[d..d + 1].clone()
+        one.push(extra)
+        extra = one
+        v = v / 16
+    }
+    loop {
+        if extra.len() >= 4 { break }
+        let padded = "0"
+        padded.push(extra)
+        extra = padded
+    }
+    extra
+}
+
+fn append_cp(mut s: str, cp: u64) {
+    let bytes: Vec<u8> = []
+    if cp < 128 {
+        bytes.push(cp.to_u8())
+    } else if cp < 2048 {
+        bytes.push((192 + cp / 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        bytes.push((224 + cp / 4096).to_u8())
+        bytes.push((128 + (cp / 64) % 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    } else {
+        bytes.push((240 + cp / 262144).to_u8())
+        bytes.push((128 + (cp / 4096) % 64).to_u8())
+        bytes.push((128 + (cp / 64) % 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    }
+    let decoded = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed {} => ""
+    }
+    s.push(decoded)
+}
+
+/// ASCII + Cyrillic/Greek simple lowercase; enough for collision keys
+/// and extension comparison (Arabic has no case).
+fn lower(s: str) -> str {
+    let out = ""
+    for cp in cps(s) {
+        let v = if cp >= 65 && cp <= 90 { cp + 32 }
+            else if cp >= 1040 && cp <= 1071 { cp + 32 }
+            else if cp >= 913 && cp <= 937 && cp != 930 { cp + 32 }
+            else { cp }
+        append_cp(mut out, v)
+    }
+    out
+}
+
+fn in_list(list: Vec<str>, v: str) -> bool {
+    for x in list {
+        if x == v { return true }
+    }
+    false
+}
+
+fn risky_exts() -> Vec<str> {
+    ["exe", "scr", "bat", "cmd", "ps1", "vbs", "js", "jse", "jar", "msi",
+     "dll", "com", "pif", "hta", "lnk", "reg", "cpl", "inf", "wsf", "sh"]
+}
+
+fn doc_exts() -> Vec<str> {
+    ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "jpg", "jpeg",
+     "png", "gif", "txt", "mp3", "mp4", "zip", "csv", "odt"]
+}
+
+fn reserved_stems() -> Vec<str> {
+    ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5",
+     "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4",
+     "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "conin$", "conout$"]
+}
+
+fn first_cp(name: str, kind: u64) -> u64 {
+    for cp in cps(name) {
+        let hit = if kind == 0 { is_bidi(cp) }
+            else if kind == 1 { is_zero_width(cp) }
+            else { is_control(cp) }
+        if hit { return cp }
+    }
+    0
+}
+
+fn any_cp(name: str, lo: u64, hi: u64) -> bool {
+    for cp in cps(name) {
+        if cp >= lo && cp <= hi { return true }
+    }
+    false
+}
+
+fn has_cp(name: str, cp: u64) -> bool { any_cp(name, cp, cp) }
+
+/// Check a single file name (one path component, valid UTF-8).
+pub fn check_name(name: str) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    let bidi = first_cp(name, 0)
+    if bidi != 0 {
+        let sev = if bidi == 8206 || bidi == 8207 || bidi == 1564 { 1 } else { 3 }
+        let msg = "bidi control U+"
+        msg.push(hex4(bidi))
+        msg.push(" can visually reorder the name/extension")
+        out.push(Issue { code: "bidi-control", severity: sev, message: msg })
+    }
+    let zw = first_cp(name, 1)
+    if zw != 0 {
+        let msg = "invisible character U+"
+        msg.push(hex4(zw))
+        msg.push(" hides part of the name")
+        out.push(Issue { code: "zero-width", severity: 2, message: msg })
+    }
+    let ctl = first_cp(name, 2)
+    if ctl != 0 || has_cp(name, 0) {
+        let msg = "control character U+"
+        msg.push(hex4(ctl))
+        msg.push(" in name (terminal/log injection risk)")
+        out.push(Issue { code: "control-char", severity: 3, message: msg })
+    }
+    if has_cp(name, 9) {
+        out.push(Issue { code: "tab-in-name", severity: 1, message: "tab character in name" })
+    }
+    if name.starts_with("-") {
+        out.push(Issue { code: "leading-dash", severity: 1,
+            message: "leading '-' is parsed as an option by many tools" })
+    }
+    if name.starts_with(" ") || name.ends_with(" ") {
+        out.push(Issue { code: "edge-space", severity: 2,
+            message: "leading/trailing space breaks Windows and many scripts" })
+    }
+    if name.ends_with(".") && name != "." && name != ".." {
+        out.push(Issue { code: "trailing-dot", severity: 2,
+            message: "trailing dot is stripped on Windows (name collision risk)" })
+    }
+    if has_cp(name, 60) || has_cp(name, 62) || has_cp(name, 58) || has_cp(name, 34)
+        || has_cp(name, 124) || has_cp(name, 63) || has_cp(name, 42) {
+        out.push(Issue { code: "windows-illegal", severity: 1,
+            message: "character illegal on Windows/NTFS (<>:\"|?*)" })
+    }
+    let parts = name.split(".")
+    if parts.len() > 0 {
+        let stem_raw = parts[0]
+        let stem = ""
+        for cp in cps(stem_raw) {
+            if cp == 185 { stem.push("1") }
+            else if cp == 178 { stem.push("2") }
+            else if cp == 179 { stem.push("3") }
+            else { append_cp(mut stem, cp) }
+        }
+        let stem_key = lower(stem.trim())
+        if in_list(reserved_stems(), stem_key) {
+            let msg = "'"
+            msg.push(stem_key)
+            msg.push("' is a reserved device name on Windows")
+            out.push(Issue { code: "windows-reserved", severity: 2, message: msg })
+        }
+    }
+    if parts.len() >= 3 {
+        let last = lower(parts[parts.len() - 1])
+        let prev = lower(parts[parts.len() - 2])
+        if in_list(risky_exts(), last) && in_list(doc_exts(), prev) {
+            let msg = "looks like ."
+            msg.push(prev)
+            msg.push(" but really ends .")
+            msg.push(last)
+            out.push(Issue { code: "double-extension", severity: 3, message: msg })
+        }
+    }
+    // Per-token script mixing: a Cyrillic word beside a Latin word is
+    // legitimate; a Cyrillic letter inside one Latin-looking word is not.
+    let stem_part = if parts.len() >= 2 {
+        let joined = ""
+        let i: u64 = 0
+        loop {
+            if i + 1 >= parts.len() { break }
+            if i > 0 { joined.push(".") }
+            joined.push(parts[i])
+            i += 1
+        }
+        joined
+    } else {
+        name.clone()
+    }
+    let tok_latin = false
+    let tok_confusable = false
+    let mixed = false
+    for cp in cps(stem_part) {
+        let alnum = (cp >= 48 && cp <= 57) || is_latin(cp) || is_cyrillic(cp)
+            || is_greek(cp) || cp >= 128
+        if alnum {
+            if is_latin(cp) { tok_latin = true }
+            if is_cyrillic(cp) || is_greek(cp) { tok_confusable = true }
+        } else {
+            if tok_latin && tok_confusable { mixed = true }
+            tok_latin = false
+            tok_confusable = false
+        }
+    }
+    if tok_latin && tok_confusable { mixed = true }
+    if mixed {
+        out.push(Issue { code: "mixed-confusable-script", severity: 2,
+            message: "Latin mixed with Cyrillic/Greek look-alike letters in one word" })
+    }
+    if any_cp(name, 917504, 917631) {
+        out.push(Issue { code: "tag-char", severity: 3,
+            message: "Unicode tag character (invisible payload)" })
+    }
+    if has_cp(name, 65533) {
+        out.push(Issue { code: "replacement-char", severity: 2,
+            message: "U+FFFD replacement char: original name was mangled" })
+    }
+    if has_cp(name, 65295) || has_cp(name, 65340) || has_cp(name, 65306) {
+        out.push(Issue { code: "lookalike-separator", severity: 2,
+            message: "look-alike slash/backslash/colon can fake a path or ADS" })
+    }
+    if name.len() > 0 && name != "." && name != ".." {
+        let only = true
+        for cp in cps(name) {
+            if cp != 46 && cp != 32 { only = false }
+        }
+        if only {
+            out.push(Issue { code: "dots-spaces-only", severity: 2,
+                message: "name is only dots/spaces (empty after Windows trimming)" })
+        }
+    }
+    if any_cp(name, 65024, 65039) {
+        out.push(Issue { code: "variation-selector", severity: 1,
+            message: "variation selector in name" })
+    }
+    if has_cp(name, 65294) || has_cp(name, 8228) || has_cp(name, 12290) {
+        out.push(Issue { code: "lookalike-dot", severity: 2,
+            message: "look-alike dot can fake an extension boundary" })
+    }
+    if any_cp(name, 65281, 65374) {
+        out.push(Issue { code: "fullwidth", severity: 1,
+            message: "fullwidth ASCII look-alike in name" })
+    }
+    if any_cp(name, 768, 879) {
+        out.push(Issue { code: "decomposed-unicode", severity: 1,
+            message: "combining marks (NFD-like): may collide with composed form elsewhere" })
+    }
+    out
+}
+
+/// Key used to spot sibling names that differ only invisibly or by case.
+pub fn collision_key(name: str) -> str {
+    let kept = ""
+    for cp in cps(name) {
+        if !is_bidi(cp) && !is_zero_width(cp) && !is_control(cp) && cp != 9 {
+            append_cp(mut kept, cp)
+        }
+    }
+    let trimmed = kept
+    loop {
+        if trimmed.ends_with(" ") || trimmed.ends_with(".") {
+            trimmed = trimmed[0..trimmed.len() - 1]
+        } else {
+            break
+        }
+    }
+    lower(trimmed)
+}
+
+/// Escape a string for safe terminal display: invisible/control chars
+/// become \u{XXXX} so a hostile name cannot spoof the report itself.
+pub fn sanitize(s: str) -> str {
+    let out = ""
+    for cp in cps(s) {
+        if is_bidi(cp) || is_zero_width(cp) || is_control(cp) || cp == 9 {
+            out.push("\\u{")
+            out.push(hex4(cp))
+            out.push("}")
+        } else {
+            append_cp(mut out, cp)
+        }
+    }
+    out
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = ""
+    for cp in cps(s) {
+        if cp == 34 { out.push("\\\"") }
+        else if cp == 92 { out.push("\\\\") }
+        else if cp == 10 { out.push("\\n") }
+        else if cp == 13 { out.push("\\r") }
+        else if cp == 9 { out.push("\\t") }
+        else if cp > 65535 {
+            // JSON \u needs a surrogate pair above the BMP.
+            let v = cp - 65536
+            out.push("\\u")
+            out.push(lower(hex4(55296 + v / 1024)))
+            out.push("\\u")
+            out.push(lower(hex4(56320 + v % 1024)))
+        }
+        else if cp < 32 || is_bidi(cp) || is_zero_width(cp) {
+            out.push("\\u")
+            out.push(lower(hex4(cp)))
+        } else {
+            append_cp(mut out, cp)
+        }
+    }
+    out
+}
+
+pub fn bytes_hex(bytes: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let v = b.to_u64()
+        out.push(digits[v / 16..v / 16 + 1])
+        out.push(digits[v % 16..v % 16 + 1])
+    }
+    out
+}
+
+fn severity_name(sev: u64) -> str {
+    if sev >= 3 { "high" } else if sev == 2 { "medium" } else { "low" }
+}
+
+struct Job { path: str, depth: u64, is_dir: bool }
+
+fn audit_name(mut report: Report, path: str, name: str) {
+    report.scanned += 1
+    for issue in check_name(name) {
+        report.findings.push(Finding {
+            path: path.clone(), name: name.clone(), code: issue.code.clone(),
+            severity: issue.severity, message: issue.message.clone(),
+        })
+    }
+}
+
+fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    let i = parts.len()
+    loop {
+        if i == 0 { break "" }
+        i -= 1
+        if parts[i].len() > 0 { break parts[i].clone() }
+    }
+}
+
+fn join_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") {
+        let out = dir.clone()
+        out.push(name)
+        out
+    } else {
+        let out = dir.clone()
+        out.push("/")
+        out.push(name)
+        out
+    }
+}
+
+/// Walk roots recursively (never following symlinks), auditing every
+/// component name and detecting sibling collisions per directory.
+/// Non-UTF-8 names are reported from list_lossless; descending into a
+/// non-UTF-8 directory is impossible through Blood's text Fs in
+/// 0.0.26, so that case is an error (partial scan), never "clean".
+fn scan(roots: Vec<str>, max_depth: i64) -> Report
+    needs { std.sys.Fs }
+{
+    let report = Report { scanned: 0, findings: [], errors: [] }
+    let stack: Vec<Job> = []
+    for root in roots {
+        let st = try { std.sys.Fs.stat(root)? } catch {
+            std.sys.IoError {} => {
+                let msg = "error: cannot stat "
+                msg.push(sanitize(root))
+                report.errors.push(msg)
+                continue
+            }
+        }
+        let name = base_name(root)
+        if name.len() > 0 && name != "." && name != ".." {
+            audit_name(mut report, root, name)
+        }
+        if st.kind == .Dir {
+            stack.push(Job { path: root.clone(), depth: 0, is_dir: true })
+        }
+    }
+    loop {
+        if stack.is_empty() { break }
+        let job = try { stack.pop()? } catch {
+            std.NotFound {} => break
+        }
+        if !job.is_dir { continue }
+        if max_depth >= 0 && job.depth >= max_depth.to_u64() { continue }
+        let listing = try { std.sys.Fs.list_lossless(job.path)? } catch {
+            std.sys.IoError {} => {
+                let msg = "error: cannot list "
+                msg.push(sanitize(job.path))
+                report.errors.push(msg)
+                continue
+            }
+        }
+        for raw in listing.invalid {
+            report.scanned += 1
+            let shown = "[bytes:"
+            shown.push(bytes_hex(raw))
+            shown.push("]")
+            report.findings.push(Finding {
+                path: join_path(job.path, shown), name: shown.clone(),
+                code: "non-utf8-name", severity: 3,
+                message: "name is not valid UTF-8; tools may mangle or hide it",
+            })
+            let raw_path = std.bytes.of_str(job.path)
+            if !job.path.ends_with("/") { raw_path.push(47) }
+            for b in raw { raw_path.push(b) }
+            let st = try { std.sys.Fs.stat_os(std.path.OsPath.from_bytes(raw_path))? } catch {
+                std.sys.IoError {} => {
+                    let msg = "error: cannot stat non-UTF-8 name under "
+                    msg.push(sanitize(job.path))
+                    report.errors.push(msg)
+                    continue
+                }
+            }
+            if st.kind == .Dir {
+                let msg = "error: cannot descend into non-UTF-8 directory under "
+                msg.push(sanitize(job.path))
+                msg.push(" (Blood 0.0.26 has no list_os); scan is partial")
+                report.errors.push(msg)
+            }
+        }
+        // Sibling collisions within this directory.
+        let names: Vec<str> = []
+        for e in listing.entries { names.push(e.name.clone()) }
+        let i: u64 = 0
+        loop {
+            if i >= names.len() { break }
+            let j = i + 1
+            loop {
+                if j >= names.len() { break }
+                if names[i] != names[j]
+                    && collision_key(names[i]) == collision_key(names[j]) {
+                    let msg = "siblings collide as '"
+                    msg.push(sanitize(collision_key(names[i])))
+                    msg.push("' after removing invisible chars / case: ")
+                    msg.push(sanitize(names[i]))
+                    msg.push(" | ")
+                    msg.push(sanitize(names[j]))
+                    report.findings.push(Finding {
+                        path: join_path(job.path, names[i]), name: names[i].clone(),
+                        code: "sibling-collision", severity: 3, message: msg.clone(),
+                    })
+                    report.findings.push(Finding {
+                        path: join_path(job.path, names[j]), name: names[j].clone(),
+                        code: "sibling-collision", severity: 3, message: msg,
+                    })
+                }
+                j += 1
+            }
+            i += 1
+        }
+        for e in listing.entries {
+            let child = join_path(job.path, e.name)
+            audit_name(mut report, child, e.name)
+            if e.kind == .Dir {
+                stack.push(Job { path: child.clone(), depth: job.depth + 1, is_dir: true })
+            }
+        }
+    }
+    report
+}
+
+pub fn render_text(report: Report) -> str {
+    let out = ""
+    for f in report.findings {
+        out.push(severity_name(f.severity))
+        out.push(" ")
+        out.push(f.code)
+        out.push(" ")
+        out.push(sanitize(f.path))
+        out.push(" — ")
+        out.push(f.message)
+        out.push("\n")
+    }
+    for e in report.errors {
+        out.push(e)
+        out.push("\n")
+    }
+    out.push("scanned ")
+    std.text.push_u64(mut out, report.scanned)
+    out.push(" name(s), ")
+    std.text.push_u64(mut out, report.findings.len())
+    out.push(" finding(s), ")
+    std.text.push_u64(mut out, report.errors.len())
+    out.push(" error(s)\n")
+    out
+}
+
+pub fn render_json(report: Report) -> str {
+    let out = "{\"tool\":\"bidi-name-guard-blood\",\"version\":\"0.1.0\",\"schema\":1,\"scanned\":"
+    std.text.push_u64(mut out, report.scanned)
+    out.push(",\"findings\":[")
+    let i: u64 = 0
+    for f in report.findings {
+        if i > 0 { out.push(",") }
+        out.push("{\"path\":\"")
+        out.push(json_escape(f.path))
+        out.push("\",\"name\":\"")
+        out.push(json_escape(f.name))
+        out.push("\",\"code\":\"")
+        out.push(f.code)
+        out.push("\",\"severity\":\"")
+        out.push(severity_name(f.severity))
+        out.push("\",\"message\":\"")
+        out.push(json_escape(f.message))
+        out.push("\"}")
+        i += 1
+    }
+    out.push("],\"errors\":[")
+    let j: u64 = 0
+    for e in report.errors {
+        if j > 0 { out.push(",") }
+        out.push("\"")
+        out.push(json_escape(e))
+        out.push("\"")
+        j += 1
+    }
+    out.push("]}\n")
+    out
+}
+
+fn help_text() -> str {
+    "bidi-name-guard-blood 0.1.0 — audit filenames for bidi spoofing and invisible traps\n\nUSAGE:\n    bidi-name-guard-blood [--json] [--strict] [--max-depth N] [PATH...]\n\nWith no PATH, scans the current directory. Read-only; never follows symlinks.\n\nEXIT CODES:\n    0  no medium/high findings (with --strict: no findings at all)\n    1  findings at/above the threshold\n    2  usage error or partial scan (unreadable / non-UTF-8 directory)\n"
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let raw_args = std.os.args()
+        // `blood run -- ARGS` passes args without a program name; a
+        // built binary may include one. Normalise both.
+        let args = if raw_args.len() > 0
+            && raw_args[0].contains("bidi-name-guard") {
+            raw_args.slice(1, raw_args.len())
+        } else {
+            raw_args
+        }
+        let json = false
+        let strict = false
+        let max_depth: i64 = -1
+        let paths: Vec<str> = []
+        let only_paths = false
+        let i: u64 = 0
+        loop {
+            if i >= args.len() { break }
+            let arg = args[i]
+            i += 1
+            if only_paths {
+                paths.push(arg.clone())
+            } else if arg == "--" {
+                only_paths = true
+            } else if arg == "--json" {
+                json = true
+            } else if arg == "--strict" {
+                strict = true
+            } else if arg == "--help" || arg == "-h" {
+                std.sys.Stdio.write_out(help_text())?
+                return 0
+            } else if arg == "--version" || arg == "-V" {
+                std.sys.Stdio.write_out("bidi-name-guard-blood 0.1.0\n")?
+                return 0
+            } else if arg == "--max-depth" {
+                if i >= args.len() {
+                    std.sys.Stdio.eprintln("--max-depth needs a non-negative integer")
+                    return 2
+                }
+                let parsed = try { std.num.parse_u64(args[i])? } catch {
+                    std.Malformed {} => {
+                        std.sys.Stdio.eprintln("--max-depth needs a non-negative integer")
+                        return 2
+                    },
+                    std.Overflow {} => {
+                        std.sys.Stdio.eprintln("--max-depth needs a non-negative integer")
+                        return 2
+                    },
+                }
+                max_depth = parsed.to_i64()
+                i += 1
+            } else if arg.starts_with("--max-depth=") {
+                let value = arg[12..arg.len()]
+                let parsed = try { std.num.parse_u64(value)? } catch {
+                    std.Malformed {} => {
+                        std.sys.Stdio.eprintln("--max-depth needs a non-negative integer")
+                        return 2
+                    },
+                    std.Overflow {} => {
+                        std.sys.Stdio.eprintln("--max-depth needs a non-negative integer")
+                        return 2
+                    },
+                }
+                max_depth = parsed.to_i64()
+            } else if arg.starts_with("-") && arg.len() > 1 {
+                let msg = "unknown option: "
+                msg.push(sanitize(arg))
+                std.sys.Stdio.eprintln(msg)
+                return 2
+            } else {
+                paths.push(arg.clone())
+            }
+        }
+        if paths.is_empty() { paths.push(".") }
+        for p in paths {
+            if has_cp(p, 65533) {
+                std.sys.Stdio.eprintln("error: path argument contains U+FFFD; Blood 0.0.26 args() cannot carry non-UTF-8 paths losslessly")
+                return 2
+            }
+        }
+        let report = scan(paths, max_depth)
+        let rendered = if json { render_json(report) } else { render_text(report) }
+        let _written = try { std.sys.Stdio.write_out(rendered)? } catch {
+            std.sys.IoError {} => return 2
+        }
+        if !report.errors.is_empty() {
+            return 2
+        }
+        let threshold = if strict { 1 } else { 2 }
+        for f in report.findings {
+            if f.severity >= threshold { return 1 }
+        }
+        0
+    }
+}
+
+test "bidi override caught, arabic clean" {
+    assert check_name("invoice\u{202E}fdp.exe").len() > 0
+    assert check_name("تقرير 2026.pdf").len() == 0
+    assert check_name("مُتقِن Mutqin v1.0.0.4.apk").len() == 0
+}
+
+test "zwnj legitimate, zero width caught" {
+    assert check_name("می\u{200C}خواهم.txt").len() == 0
+    assert check_name("report\u{200B}.pdf").len() > 0
+}
+
+test "double extension vs legitimate" {
+    assert check_name("invoice.pdf.exe").len() > 0
+    assert check_name("photo.JPG.SCR").len() > 0
+    assert check_name("archive.tar.gz").len() == 0
+    assert check_name("file.min.js").len() == 0
+}
+
+test "reserved and windows traps" {
+    assert check_name("CON.txt").len() > 0
+    assert check_name("name.").len() > 0
+    assert check_name(" name.txt").len() > 0
+    assert check_name("-rf.txt").len() > 0
+}
+
+test "mixed script token only" {
+    assert check_name("p\u{0430}ypal.txt").len() > 0
+    assert check_name("Проект Apollo.txt").len() == 0
+}
+
+test "tag and control chars" {
+    assert check_name("a\u{E0041}.txt").len() > 0
+    assert check_name("a\u{001B}[31m.txt").len() > 0
+}
+
+test "collision key and sanitize" {
+    assert collision_key("Report.pdf") == collision_key("report\u{200B}.pdf")
+    assert sanitize("a\u{202E}b") == "a\\u{202E}b"
+    assert json_escape("a\"b") == "a\\\"b"
+}
+
+test "bytes hex" {
+    assert bytes_hex([255, 0, 65]) == "ff0041"
+}

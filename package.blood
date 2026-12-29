@@ -1,0 +1,5 @@
+Package {
+    name: "bidi_name_guard_blood"
+    version: "0.1.0"
+    entry: "bidi_name_guard_blood.main"
+}
